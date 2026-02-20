@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-02-20.16'
+$ScriptVersion = '2026-02-20.17'
 $script:AuditPolicyCategoryTextCache = $null
 
 # NinjaOne often launches scripts in a 32-bit host. Relaunch in 64-bit when needed.
@@ -1762,6 +1762,58 @@ function Write-RollupOutput {
             $RemediationResult.RollbackTriggered, $RemediationResult.RollbackSucceeded)
 }
 
+function Write-ToplineOutput {
+    param(
+        [Parameter(Mandatory = $true)]$PreResult,
+        [Parameter(Mandatory = $true)]$PostResult,
+        [Parameter(Mandatory = $true)][int]$FixedChecks,
+        [Parameter(Mandatory = $true)]$ChangeSet
+    )
+
+    if ($OutputMode -ne 'Text' -and $OutputMode -ne 'Both') {
+        return
+    }
+
+    Write-Host ("AUDIT_TOPLINE active_before={0} remediated={1} active_now={2} total={3} changed_settings={4}" -f `
+            $PreResult.PassedChecks, $FixedChecks, $PostResult.PassedChecks, $PreResult.TotalChecks, $ChangeSet.ChangedCount)
+}
+
+function Write-ContextOutput {
+    param(
+        [Parameter(Mandatory = $true)][string]$Identity,
+        [Parameter(Mandatory = $true)][bool]$IsSystem,
+        [Parameter(Mandatory = $true)][bool]$IsAdmin,
+        [Parameter(Mandatory = $true)][bool]$Is64BitProcess,
+        [Parameter(Mandatory = $true)][string]$PowerShellVersion,
+        [Parameter(Mandatory = $true)][string]$AuditPolPath,
+        [Parameter(Mandatory = $true)]$PrivilegeResults
+    )
+
+    if ($OutputMode -ne 'Text' -and $OutputMode -ne 'Both') {
+        return
+    }
+
+    Write-Host ("AUDIT_CHECK_CONTEXT computer={0} user={1} is_system={2} is_admin={3} process_arch={4} is_64bit={5} ps_version={6} auditpol_path={7} script_version={8}" -f `
+            $env:COMPUTERNAME, $Identity, $IsSystem, $IsAdmin, $env:PROCESSOR_ARCHITECTURE, $Is64BitProcess, $PowerShellVersion, $AuditPolPath, $ScriptVersion)
+    Write-Host ("AUDIT_GUARDRAILS require_system={0} require_admin={1} require_64bit={2} max_actions={3} block_disable_eventlog={4} block_log_shrink={5} block_disable_audit={6} transactional={7} failfast_on_rollback={8}" -f `
+            $RequireSystemForRemediation, $RequireAdminForRemediation, $Require64BitForRemediation, $MaxRemediationActions, `
+            (-not $AllowDisablingEventLogs), (-not $AllowLogSizeDecrease), (-not $AllowDisablingAuditFlags), $TransactionalRemediation, $FailFastOnRollback)
+
+    if ($PrivilegeResults.Count -gt 0) {
+        $enabled = @($PrivilegeResults | Where-Object { $_.Enabled }).Count
+        $failed = @($PrivilegeResults | Where-Object { -not $_.Enabled }).Count
+        $details = @($PrivilegeResults | ForEach-Object {
+                if ($_.Enabled) {
+                    "$($_.Name):Enabled"
+                }
+                else {
+                    "$($_.Name):Failed($(Get-CondensedText -Value $_.Message -MaxLength 80))"
+                }
+            }) -join ';'
+        Write-Host ("AUDIT_PRIVILEGES enabled={0} failed={1} details={2}" -f $enabled, $failed, $details)
+    }
+}
+
 $totalChecks = ($RecommendedEventLogs.Count * 2) + $RecommendedAuditSubcategories.Count
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
@@ -1776,31 +1828,8 @@ if ($isSystem -or $isAdmin) {
     $privilegeResults = @(Ensure-AuditPrivileges)
 }
 
-if ($OutputMode -eq 'Text' -or $OutputMode -eq 'Both') {
-    Write-Host ("AUDIT_CHECK_CONTEXT computer={0} user={1} is_system={2} is_admin={3} process_arch={4} is_64bit={5} ps_version={6} auditpol_path={7} script_version={8}" -f `
-            $env:COMPUTERNAME, $identity, $isSystem, $isAdmin, $env:PROCESSOR_ARCHITECTURE, $is64BitProcess, $psVersion, $auditPolPath, $ScriptVersion)
-    Write-Host ("AUDIT_GUARDRAILS require_system={0} require_admin={1} require_64bit={2} max_actions={3} block_disable_eventlog={4} block_log_shrink={5} block_disable_audit={6} transactional={7} failfast_on_rollback={8}" -f `
-            $RequireSystemForRemediation, $RequireAdminForRemediation, $Require64BitForRemediation, $MaxRemediationActions, `
-            (-not $AllowDisablingEventLogs), (-not $AllowLogSizeDecrease), (-not $AllowDisablingAuditFlags), $TransactionalRemediation, $FailFastOnRollback)
-
-    if ($privilegeResults.Count -gt 0) {
-        $enabled = @($privilegeResults | Where-Object { $_.Enabled }).Count
-        $failed = @($privilegeResults | Where-Object { -not $_.Enabled }).Count
-        $details = @($privilegeResults | ForEach-Object {
-                if ($_.Enabled) {
-                    "$($_.Name):Enabled"
-                }
-                else {
-                    "$($_.Name):Failed($(Get-CondensedText -Value $_.Message -MaxLength 80))"
-                }
-            }) -join ';'
-        Write-Host ("AUDIT_PRIVILEGES enabled={0} failed={1} details={2}" -f $enabled, $failed, $details)
-    }
-}
-
 $preFindings = @(Test-LoggingCompliance)
 $preResult = New-ComplianceResult -Findings $preFindings -TotalChecks $totalChecks -DetailLimit $MaxDetailedFindings
-Write-ComplianceOutput -Stage 'PRE' -Result $preResult
 
 $actions = @()
 $rollbackTriggered = $false
@@ -1816,25 +1845,35 @@ if ($AutoRemediate -and $preResult.FailedChecks -gt 0) {
 
 $remediationResult = New-RemediationResult -Actions $actions -DetailLimit $MaxActionDetails `
     -RollbackTriggered:$rollbackTriggered -RollbackSucceeded:$rollbackSucceeded -FailureDetected:$remediationFailureDetected
-Write-RemediationOutput -RemediationResult $remediationResult
 
 $postFindings = @(Test-LoggingCompliance)
 $postResult = New-ComplianceResult -Findings $postFindings -TotalChecks $totalChecks -DetailLimit $MaxDetailedFindings
-Write-ComplianceOutput -Stage 'POST' -Result $postResult
 
 $fixedChecks = [Math]::Max(0, ([int]$preResult.FailedChecks) - ([int]$postResult.FailedChecks))
 $changeSet = New-ChangeSetResult -Actions $actions -DetailLimit $MaxActionDetails
-Write-ChangeOutput -ChangeSet $changeSet
 
 if ($OutputMode -eq 'Text' -or $OutputMode -eq 'Both') {
+    Write-ToplineOutput -PreResult $preResult -PostResult $postResult -FixedChecks $fixedChecks -ChangeSet $changeSet
+    Write-ContextOutput -Identity $identity -IsSystem:$isSystem -IsAdmin:$isAdmin -Is64BitProcess:$is64BitProcess `
+        -PowerShellVersion $psVersion -AuditPolPath $auditPolPath -PrivilegeResults $privilegeResults
+    Write-ComplianceOutput -Stage 'PRE' -Result $preResult
+    Write-RemediationOutput -RemediationResult $remediationResult
+    Write-ComplianceOutput -Stage 'POST' -Result $postResult
+    Write-ChangeOutput -ChangeSet $changeSet
     Write-Host ("AUDIT_REMEDIATE_RESULT fixed_checks={0} remaining_noncompliant={1}" -f `
             $fixedChecks, $postResult.FailedChecks)
+    Write-RollupOutput -PreResult $preResult -RemediationResult $remediationResult -PostResult $postResult -ChangeSet $changeSet -FixedChecks $fixedChecks
 }
-
-Write-RollupOutput -PreResult $preResult -RemediationResult $remediationResult -PostResult $postResult -ChangeSet $changeSet -FixedChecks $fixedChecks
 
 if ($OutputMode -eq 'Json' -or $OutputMode -eq 'Both') {
     $rollupOutcome = if ($postResult.FailedChecks -eq 0 -and (-not $remediationResult.RollbackTriggered -or $remediationResult.RollbackSucceeded)) { 'Success' } else { 'Failed' }
+    $topline = [pscustomobject]@{
+        ActiveBefore   = $preResult.PassedChecks
+        Remediated     = $fixedChecks
+        ActiveNow      = $postResult.PassedChecks
+        TotalPolicies  = $preResult.TotalChecks
+        ChangedSettings = $changeSet.ChangedCount
+    }
     $rollup = [pscustomobject]@{
         Computer         = $env:COMPUTERNAME
         Outcome          = $rollupOutcome
@@ -1877,6 +1916,7 @@ if ($OutputMode -eq 'Json' -or $OutputMode -eq 'Both') {
             BlockDisableAuditFlags      = (-not $AllowDisablingAuditFlags)
             RequireAuditBackup          = $RequireAuditBackupBeforeChanges
         }
+        Topline         = $topline
         Precheck        = $preResult
         Remediation     = $remediationResult
         Changes         = $changeSet
