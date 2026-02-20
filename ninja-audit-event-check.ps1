@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-02-20.17'
+$ScriptVersion = '2026-02-20.19'
 $script:AuditPolicyCategoryTextCache = $null
 
 # NinjaOne often launches scripts in a 32-bit host. Relaunch in 64-bit when needed.
@@ -24,7 +24,13 @@ $OutputMode = 'Both' # Text | Json | Both
 $MaxDetailedFindings = 10
 $MaxActionDetails = 10
 $AutoRemediate = $true
+$StrictReportOnlyMode = $false
 $ExitIfStillNonCompliant = $true
+$VerificationMaxAttempts = 6
+$VerificationRetryDelayMs = 1000
+
+$BaselineProfileId = 'Fusion-Logging-Baseline'
+$BaselineProfileVersion = '2026.02.20'
 
 $RequireSystemForRemediation = $true
 $RequireAdminForRemediation = $false
@@ -132,6 +138,136 @@ function Get-TypeNameOrNull {
     }
     catch {
         return 'unknown'
+    }
+}
+
+function Get-Sha256Hex {
+    param([Parameter(Mandatory = $true)][string]$Value)
+
+    $text = [string]$Value
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($bytes)
+        return ([BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-BaselineMetadata {
+    $parts = [System.Collections.Generic.List[string]]::new()
+    [void]$parts.Add("baseline_id=$BaselineProfileId")
+    [void]$parts.Add("baseline_version=$BaselineProfileVersion")
+
+    foreach ($logName in @($RecommendedEventLogs.Keys | Sort-Object)) {
+        $cfg = $RecommendedEventLogs[$logName]
+        [void]$parts.Add("log:$logName:enabled=$([bool]$cfg.ShouldBeEnabled)")
+        [void]$parts.Add("log:$logName:minkb=$([int64]$cfg.MinimumMaximumSizeKB)")
+    }
+
+    foreach ($subcategory in @($RecommendedAuditSubcategories.Keys | Sort-Object)) {
+        $tokens = @($RecommendedAuditSubcategories[$subcategory] | Sort-Object)
+        [void]$parts.Add("audit:$subcategory:tokens=$($tokens -join '+')")
+    }
+
+    [void]$parts.Add("guardrail:require_system=$RequireSystemForRemediation")
+    [void]$parts.Add("guardrail:require_admin=$RequireAdminForRemediation")
+    [void]$parts.Add("guardrail:require_64bit=$Require64BitForRemediation")
+    [void]$parts.Add("guardrail:max_actions=$MaxRemediationActions")
+    [void]$parts.Add("guardrail:transactional=$TransactionalRemediation")
+    [void]$parts.Add("guardrail:block_disable_eventlog=$(-not $AllowDisablingEventLogs)")
+    [void]$parts.Add("guardrail:block_log_shrink=$(-not $AllowLogSizeDecrease)")
+    [void]$parts.Add("guardrail:block_disable_audit=$(-not $AllowDisablingAuditFlags)")
+
+    $raw = $parts -join '|'
+    $hash = Get-Sha256Hex -Value $raw
+    return [pscustomobject]@{
+        Id      = $BaselineProfileId
+        Version = $BaselineProfileVersion
+        Hash    = $hash
+    }
+}
+
+function Invoke-WithRetry {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock,
+        [int]$MaxAttempts = 5,
+        [int]$DelayMs = 1000,
+        [string]$Operation = 'Operation'
+    )
+
+    if ($MaxAttempts -lt 1) {
+        $MaxAttempts = 1
+    }
+
+    $attempt = 0
+    while ($attempt -lt $MaxAttempts) {
+        $attempt++
+        try {
+            return & $ScriptBlock
+        }
+        catch {
+            if ($attempt -ge $MaxAttempts) {
+                throw "$Operation failed after $attempt attempts: $(Get-ErrorText -ErrorRecord $_ -MaxLength 600)"
+            }
+
+            Start-Sleep -Milliseconds $DelayMs
+        }
+    }
+}
+
+function Get-DefaultReasonCode {
+    param(
+        [Parameter(Mandatory = $true)][string]$Result,
+        [string]$Area = '',
+        [string]$Action = ''
+    )
+
+    $normalizedArea = ([string]$Area).Trim()
+    $normalizedAction = ([string]$Action).Trim()
+
+    switch ($Result) {
+        'Success' {
+            if ($normalizedArea -eq 'Rollback') {
+                return 'ROLLBACK_APPLIED'
+            }
+
+            if ($normalizedArea -eq 'EventLog' -or $normalizedArea -eq 'AuditPolicy') {
+                return 'CHANGE_APPLIED'
+            }
+
+            return 'SUCCESS_UNSPECIFIED'
+        }
+        'Skipped' {
+            switch -Regex ($normalizedAction) {
+                '^RequireSystem$' { return 'GUARDRAIL_REQUIRE_SYSTEM' }
+                '^RequireAdministrator$' { return 'GUARDRAIL_REQUIRE_ADMIN' }
+                '^Require64Bit$' { return 'GUARDRAIL_REQUIRE_64BIT' }
+                '^MaxRemediationActions$' { return 'GUARDRAIL_MAX_ACTIONS' }
+                '^SkipAuditWhenUnreadable$' { return 'AUDIT_READ_ERROR' }
+                '^NoOp$' { return 'NO_CHANGE_NEEDED' }
+                '^Block' { return 'GUARDRAIL_BLOCKED_CHANGE' }
+                default { return 'SKIP_UNSPECIFIED' }
+            }
+        }
+        'Failed' {
+            if ($normalizedArea -eq 'Rollback') {
+                return 'ROLLBACK_FAILED'
+            }
+
+            if ($normalizedArea -eq 'EventLog') {
+                return 'EVLOG_REMEDIATION_FAILED'
+            }
+
+            if ($normalizedArea -eq 'AuditPolicy') {
+                return 'AUDIT_REMEDIATION_FAILED'
+            }
+
+            return 'FAIL_UNSPECIFIED'
+        }
+        default { return 'INFO_UNSPECIFIED' }
     }
 }
 
@@ -281,15 +417,44 @@ function Add-RemediationAction {
         [Parameter(Mandatory = $true)][string]$Item,
         [Parameter(Mandatory = $true)][string]$Action,
         [Parameter(Mandatory = $true)][string]$Result,
-        [string]$Detail = ''
+        [string]$Detail = '',
+        [string]$ReasonCode = '',
+        [string]$Before = '',
+        [string]$After = ''
     )
 
+    if ([string]::IsNullOrWhiteSpace($ReasonCode)) {
+        $ReasonCode = Get-DefaultReasonCode -Result $Result -Area $Area -Action $Action
+    }
+
     $Actions.Add([pscustomobject]@{
-            Area   = $Area
-            Item   = $Item
-            Action = $Action
-            Result = $Result
-            Detail = Get-CondensedText -Value $Detail
+            Area       = $Area
+            Item       = $Item
+            Action     = $Action
+            Result     = $Result
+            ReasonCode = $ReasonCode
+            Before     = [string]$Before
+            After      = [string]$After
+            Detail     = Get-CondensedText -Value $Detail
+        })
+}
+
+function Add-Finding {
+    param(
+        [Parameter(Mandatory = $true)]$Findings,
+        [Parameter(Mandatory = $true)][string]$Area,
+        [Parameter(Mandatory = $true)][string]$Item,
+        [Parameter(Mandatory = $true)]$Current,
+        [Parameter(Mandatory = $true)]$Recommended,
+        [Parameter(Mandatory = $true)][string]$ReasonCode
+    )
+
+    $Findings.Add([pscustomobject]@{
+            Area        = [string]$Area
+            Item        = [string]$Item
+            Current     = [string]$Current
+            Recommended = [string]$Recommended
+            ReasonCode  = [string]$ReasonCode
         })
 }
 
@@ -995,7 +1160,7 @@ function Restore-EventLogStateSnapshot {
     $allSuccess = $true
     foreach ($state in @($Snapshot)) {
         if (-not $state.Readable) {
-            Add-RemediationAction -Actions $Actions -Area 'Rollback' -Item "$($state.LogName)" -Action 'RestoreEventLogState' -Result 'Failed' -Detail "Snapshot unreadable: $($state.Error)"
+            Add-RemediationAction -Actions $Actions -Area 'Rollback' -Item "$($state.LogName)" -Action 'RestoreEventLogState' -Result 'Failed' -ReasonCode 'ROLLBACK_SNAPSHOT_UNREADABLE' -Detail "Snapshot unreadable: $($state.Error)"
             $allSuccess = $false
             continue
         }
@@ -1024,10 +1189,10 @@ function Restore-EventLogStateSnapshot {
                 throw "Restore verification failed for MaxSizeKB. Expected $($state.MaxSizeKB), found $verifyKb."
             }
 
-            Add-RemediationAction -Actions $Actions -Area 'Rollback' -Item "$($state.LogName)" -Action "RestoreEventLog enabled=$enabledValue;maxkb=$($state.MaxSizeKB)" -Result 'Success'
+            Add-RemediationAction -Actions $Actions -Area 'Rollback' -Item "$($state.LogName)" -Action "RestoreEventLog enabled=$enabledValue;maxkb=$($state.MaxSizeKB)" -Result 'Success' -ReasonCode 'ROLLBACK_EVENTLOG_RESTORED'
         }
         catch {
-            Add-RemediationAction -Actions $Actions -Area 'Rollback' -Item "$($state.LogName)" -Action "RestoreEventLog enabled=$enabledValue;maxkb=$($state.MaxSizeKB)" -Result 'Failed' -Detail (Get-ErrorText -ErrorRecord $_)
+            Add-RemediationAction -Actions $Actions -Area 'Rollback' -Item "$($state.LogName)" -Action "RestoreEventLog enabled=$enabledValue;maxkb=$($state.MaxSizeKB)" -Result 'Failed' -ReasonCode 'ROLLBACK_EVENTLOG_FAILED' -Detail (Get-ErrorText -ErrorRecord $_)
             $allSuccess = $false
         }
     }
@@ -1046,30 +1211,18 @@ function Test-LoggingCompliance {
             $currentMaxKB = [math]::Round($log.MaximumSizeInBytes / 1KB)
 
             if ($log.IsEnabled -ne [bool]$expected.ShouldBeEnabled) {
-                $findings.Add([pscustomobject]@{
-                        Area        = 'EventLog'
-                        Item        = "$logName Enabled"
-                        Current     = $log.IsEnabled
-                        Recommended = [bool]$expected.ShouldBeEnabled
-                    })
+                Add-Finding -Findings $findings -Area 'EventLog' -Item "$logName Enabled" `
+                    -Current $log.IsEnabled -Recommended ([bool]$expected.ShouldBeEnabled) -ReasonCode 'EVLOG_ENABLED_MISMATCH'
             }
 
             if ($currentMaxKB -lt [int64]$expected.MinimumMaximumSizeKB) {
-                $findings.Add([pscustomobject]@{
-                        Area        = 'EventLog'
-                        Item        = "$logName MaxSizeKB"
-                        Current     = $currentMaxKB
-                        Recommended = ">= $([int64]$expected.MinimumMaximumSizeKB)"
-                    })
+                Add-Finding -Findings $findings -Area 'EventLog' -Item "$logName MaxSizeKB" `
+                    -Current $currentMaxKB -Recommended (">= $([int64]$expected.MinimumMaximumSizeKB)") -ReasonCode 'EVLOG_SIZE_BELOW_MIN'
             }
         }
         catch {
-            $findings.Add([pscustomobject]@{
-                    Area        = 'EventLog'
-                    Item        = $logName
-                    Current     = 'Unavailable'
-                    Recommended = 'Readable by script account'
-                })
+            Add-Finding -Findings $findings -Area 'EventLog' -Item $logName `
+                -Current 'Unavailable' -Recommended 'Readable by script account' -ReasonCode 'EVLOG_UNREADABLE'
         }
     }
 
@@ -1086,22 +1239,16 @@ function Test-LoggingCompliance {
             }
 
             if ($missing.Count -gt 0) {
-                $findings.Add([pscustomobject]@{
-                        Area        = 'AuditPolicy'
-                        Item        = $subcategory
-                        Current     = $currentString
-                        Recommended = ($required -join ' + ')
-                    })
+                Add-Finding -Findings $findings -Area 'AuditPolicy' -Item $subcategory `
+                    -Current $currentString -Recommended ($required -join ' + ') -ReasonCode 'AUDIT_FLAG_MISSING'
             }
         }
         catch {
             $auditError = Get-ErrorText -ErrorRecord $_ -MaxLength 1200
-            $findings.Add([pscustomobject]@{
-                    Area        = 'AuditPolicy'
-                    Item        = 'auditpol'
-                    Current     = "subcategory=$subcategory $auditError"
-                    Recommended = 'Validate auditpol output format/parsing and confirm elevated 64-bit context'
-                })
+            Add-Finding -Findings $findings -Area 'AuditPolicy' -Item 'auditpol' `
+                -Current ("subcategory=$subcategory $auditError") `
+                -Recommended 'Validate auditpol output format/parsing and confirm elevated 64-bit context' `
+                -ReasonCode 'AUDIT_READ_ERROR'
             break
         }
     }
@@ -1124,7 +1271,7 @@ function Invoke-LoggingRemediation {
     $transactionEnabled = [bool]$TransactionalRemediation
 
     if ($RequireSystemForRemediation -and -not $IsSystem) {
-        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'ExecutionContext' -Action 'RequireSystem' -Result 'Skipped' -Detail 'Remediation skipped: not running as SYSTEM.'
+        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'ExecutionContext' -Action 'RequireSystem' -Result 'Skipped' -ReasonCode 'GUARDRAIL_REQUIRE_SYSTEM' -Detail 'Remediation skipped: not running as SYSTEM.'
         return [pscustomobject]@{
             Actions           = @($actions)
             RollbackTriggered = $rollbackTriggered
@@ -1134,7 +1281,7 @@ function Invoke-LoggingRemediation {
     }
 
     if ($RequireAdminForRemediation -and -not $IsSystem -and -not $IsAdmin) {
-        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'ExecutionContext' -Action 'RequireAdministrator' -Result 'Skipped' -Detail 'Remediation skipped: process token is not Administrator.'
+        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'ExecutionContext' -Action 'RequireAdministrator' -Result 'Skipped' -ReasonCode 'GUARDRAIL_REQUIRE_ADMIN' -Detail 'Remediation skipped: process token is not Administrator.'
         return [pscustomobject]@{
             Actions           = @($actions)
             RollbackTriggered = $rollbackTriggered
@@ -1144,7 +1291,7 @@ function Invoke-LoggingRemediation {
     }
 
     if ($Require64BitForRemediation -and -not $Is64BitProcess) {
-        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'ExecutionContext' -Action 'Require64Bit' -Result 'Skipped' -Detail 'Remediation skipped: not running in a 64-bit process.'
+        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'ExecutionContext' -Action 'Require64Bit' -Result 'Skipped' -ReasonCode 'GUARDRAIL_REQUIRE_64BIT' -Detail 'Remediation skipped: not running in a 64-bit process.'
         return [pscustomobject]@{
             Actions           = @($actions)
             RollbackTriggered = $rollbackTriggered
@@ -1156,7 +1303,7 @@ function Invoke-LoggingRemediation {
     $baselineValidation = Test-BaselineGuardrails
     if (-not $baselineValidation.IsValid) {
         foreach ($message in $baselineValidation.Messages) {
-            Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'Baseline' -Action 'ValidateBaseline' -Result 'Skipped' -Detail $message
+            Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'Baseline' -Action 'ValidateBaseline' -Result 'Skipped' -ReasonCode 'GUARDRAIL_BASELINE_INVALID' -Detail $message
         }
         return [pscustomobject]@{
             Actions           = @($actions)
@@ -1173,20 +1320,20 @@ function Invoke-LoggingRemediation {
     foreach ($finding in $CurrentFindings) {
         if ($finding.Area -eq 'EventLog') {
             if ([string]$finding.Current -eq 'Unavailable') {
-                Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipUnreadableEventLog' -Result 'Skipped' -Detail 'Event log state unreadable; no blind remediation applied.'
+                Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipUnreadableEventLog' -Result 'Skipped' -ReasonCode 'EVLOG_UNREADABLE' -Detail 'Event log state unreadable; no blind remediation applied.'
                 continue
             }
 
             if ($finding.Item -match '^(.+?)\s+Enabled$') {
                 $logName = $matches[1]
                 if (-not $RecommendedEventLogs.ContainsKey($logName)) {
-                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipUnknownLog' -Result 'Skipped' -Detail 'Event log not in baseline; remediation skipped.'
+                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipUnknownLog' -Result 'Skipped' -ReasonCode 'GUARDRAIL_UNKNOWN_LOG' -Detail 'Event log not in baseline; remediation skipped.'
                     continue
                 }
 
                 $desiredEnabled = [bool]$RecommendedEventLogs[$logName].ShouldBeEnabled
                 if (-not $AllowDisablingEventLogs -and -not $desiredEnabled) {
-                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'BlockDisableLog' -Result 'Skipped' -Detail 'Guardrail prevents disabling event logs.'
+                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'BlockDisableLog' -Result 'Skipped' -ReasonCode 'GUARDRAIL_BLOCK_DISABLE_EVENTLOG' -Detail 'Guardrail prevents disabling event logs.'
                     continue
                 }
 
@@ -1205,18 +1352,18 @@ function Invoke-LoggingRemediation {
             if ($finding.Item -match '^(.+?)\s+MaxSizeKB$') {
                 $logName = $matches[1]
                 if (-not $RecommendedEventLogs.ContainsKey($logName)) {
-                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipUnknownLog' -Result 'Skipped' -Detail 'Event log not in baseline; remediation skipped.'
+                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipUnknownLog' -Result 'Skipped' -ReasonCode 'GUARDRAIL_UNKNOWN_LOG' -Detail 'Event log not in baseline; remediation skipped.'
                     continue
                 }
 
                 $minKb = 0L
                 if (-not (Try-ParseInt64 -Value $RecommendedEventLogs[$logName].MinimumMaximumSizeKB -Parsed ([ref]$minKb))) {
-                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipInvalidTargetSize' -Result 'Skipped' -Detail 'Baseline MinimumMaximumSizeKB is not numeric.'
+                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipInvalidTargetSize' -Result 'Skipped' -ReasonCode 'GUARDRAIL_INVALID_TARGET_SIZE' -Detail 'Baseline MinimumMaximumSizeKB is not numeric.'
                     continue
                 }
 
                 if ($minKb -lt $MinimumAllowedLogSizeKB -or $minKb -gt $MaximumAllowedLogSizeKB) {
-                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipOutOfRangeTargetSize' -Result 'Skipped' -Detail "Target size $minKb KB is outside allowed range $MinimumAllowedLogSizeKB-$MaximumAllowedLogSizeKB KB."
+                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipOutOfRangeTargetSize' -Result 'Skipped' -ReasonCode 'GUARDRAIL_TARGET_SIZE_OUT_OF_RANGE' -Detail "Target size $minKb KB is outside allowed range $MinimumAllowedLogSizeKB-$MaximumAllowedLogSizeKB KB."
                     continue
                 }
 
@@ -1232,7 +1379,7 @@ function Invoke-LoggingRemediation {
                 continue
             }
 
-            Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipUnsupportedEventFinding' -Result 'Skipped' -Detail 'Unsupported event log finding shape; no remediation applied.'
+            Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item [string]$finding.Item -Action 'SkipUnsupportedEventFinding' -Result 'Skipped' -ReasonCode 'GUARDRAIL_UNSUPPORTED_FINDING' -Detail 'Unsupported event log finding shape; no remediation applied.'
             continue
         }
 
@@ -1244,18 +1391,18 @@ function Invoke-LoggingRemediation {
 
     $auditCheckFailure = @($CurrentFindings | Where-Object { $_.Area -eq 'AuditPolicy' -and $_.Item -eq 'auditpol' })
     if ($auditCheckFailure.Count -gt 0) {
-        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'AuditPolicy' -Action 'SkipAuditWhenUnreadable' -Result 'Skipped' -Detail 'Audit policy check failed; audit remediation skipped to avoid blind changes.'
+        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'AuditPolicy' -Action 'SkipAuditWhenUnreadable' -Result 'Skipped' -ReasonCode 'AUDIT_READ_ERROR' -Detail 'Audit policy check failed; audit remediation skipped to avoid blind changes.'
     }
     else {
         foreach ($finding in ($CurrentFindings | Where-Object { $_.Area -eq 'AuditPolicy' })) {
             $subcategory = [string]$finding.Item
             if (-not $RecommendedAuditSubcategories.ContainsKey($subcategory)) {
-                Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item $subcategory -Action 'SkipUnknownSubcategory' -Result 'Skipped' -Detail 'Audit subcategory not in baseline; remediation skipped.'
+                Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item $subcategory -Action 'SkipUnknownSubcategory' -Result 'Skipped' -ReasonCode 'GUARDRAIL_UNKNOWN_AUDIT_SUBCATEGORY' -Detail 'Audit subcategory not in baseline; remediation skipped.'
                 continue
             }
 
             if ([string]$finding.Current -eq 'Missing') {
-                Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item $subcategory -Action 'SkipMissingSubcategory' -Result 'Skipped' -Detail 'Audit subcategory missing on endpoint; remediation skipped.'
+                Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item $subcategory -Action 'SkipMissingSubcategory' -Result 'Skipped' -ReasonCode 'AUDIT_SUBCATEGORY_MISSING' -Detail 'Audit subcategory missing on endpoint; remediation skipped.'
                 continue
             }
 
@@ -1272,6 +1419,7 @@ function Invoke-LoggingRemediation {
                 if ($planKeys.Add($key)) {
                     $auditPlans.Add([pscustomobject]@{
                             Subcategory   = $subcategory
+                            CurrentSetting = [string]$finding.Current
                             EnableSuccess = $enableSuccess
                             EnableFailure = $enableFailure
                             DisableSuccess = $disableSuccess
@@ -1284,7 +1432,7 @@ function Invoke-LoggingRemediation {
 
     $plannedCount = $eventPlans.Count + $auditPlans.Count
     if ($plannedCount -gt $MaxRemediationActions) {
-        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'Plan' -Action 'MaxRemediationActions' -Result 'Skipped' -Detail "Planned remediation count ($plannedCount) exceeds max allowed ($MaxRemediationActions); run aborted."
+        Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'Plan' -Action 'MaxRemediationActions' -Result 'Skipped' -ReasonCode 'GUARDRAIL_MAX_ACTIONS' -Detail "Planned remediation count ($plannedCount) exceeds max allowed ($MaxRemediationActions); run aborted."
         return [pscustomobject]@{
             Actions           = @($actions)
             RollbackTriggered = $rollbackTriggered
@@ -1302,7 +1450,7 @@ function Invoke-LoggingRemediation {
         $unreadableSnapshot = @($eventSnapshot | Where-Object { -not $_.Readable })
         if ($unreadableSnapshot.Count -gt 0) {
             foreach ($entry in $unreadableSnapshot) {
-                Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item $entry.LogName -Action 'TransactionSnapshotRequired' -Result 'Skipped' -Detail "Could not capture rollback snapshot: $($entry.Error)"
+                Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item $entry.LogName -Action 'TransactionSnapshotRequired' -Result 'Skipped' -ReasonCode 'GUARDRAIL_ROLLBACK_SNAPSHOT_REQUIRED' -Detail "Could not capture rollback snapshot: $($entry.Error)"
             }
 
             return [pscustomobject]@{
@@ -1317,7 +1465,7 @@ function Invoke-LoggingRemediation {
     if ($auditPlans.Count -gt 0 -and $RequireAuditBackupBeforeChanges) {
         $backup = Backup-AuditPolicy
         if (-not $backup.Success) {
-            Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'AuditPolicy' -Action 'BackupBeforeAuditChanges' -Result 'Skipped' -Detail $backup.Message
+            Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item 'AuditPolicy' -Action 'BackupBeforeAuditChanges' -Result 'Skipped' -ReasonCode 'GUARDRAIL_AUDIT_BACKUP_FAILED' -Detail $backup.Message
             if ($transactionEnabled) {
                 return [pscustomobject]@{
                     Actions           = @($actions)
@@ -1345,9 +1493,11 @@ function Invoke-LoggingRemediation {
             $enabledValue = if ($targetEnabled) { 'true' } else { 'false' }
             try {
                 $before = Get-WinEvent -ListLog $plan.LogName
+                $beforeEnabled = [bool]$before.IsEnabled
+                $beforeLabel = if ($beforeEnabled) { 'true' } else { 'false' }
 
-                if ($before.IsEnabled -eq $targetEnabled) {
-                    Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) Enabled" -Action "SetEnabled=$enabledValue" -Result 'Skipped' -Detail 'Already at desired enabled state.'
+                if ($beforeEnabled -eq $targetEnabled) {
+                    Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) Enabled" -Action "SetEnabled=$enabledValue" -Result 'Skipped' -ReasonCode 'NO_CHANGE_NEEDED' -Before $beforeLabel -After $beforeLabel -Detail 'Already at desired enabled state.'
                     continue
                 }
 
@@ -1356,15 +1506,22 @@ function Invoke-LoggingRemediation {
                     throw ($output | Out-String).Trim()
                 }
 
-                $after = Get-WinEvent -ListLog $plan.LogName
-                if ($after.IsEnabled -ne $targetEnabled) {
-                    throw "Verification failed: expected enabled state '$targetEnabled' after write."
-                }
+                $after = Invoke-WithRetry -Operation "Verify event log enabled state for $($plan.LogName)" `
+                    -MaxAttempts $VerificationMaxAttempts -DelayMs $VerificationRetryDelayMs -ScriptBlock {
+                        $candidate = Get-WinEvent -ListLog $plan.LogName
+                        if ([bool]$candidate.IsEnabled -ne $targetEnabled) {
+                            throw "Verification pending: expected enabled state '$targetEnabled', found '$([bool]$candidate.IsEnabled)'."
+                        }
 
-                Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) Enabled" -Action "SetEnabled=$enabledValue" -Result 'Success'
+                        return $candidate
+                    }
+                $afterEnabled = [bool]$after.IsEnabled
+                $afterLabel = if ($afterEnabled) { 'true' } else { 'false' }
+
+                Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) Enabled" -Action "SetEnabled=$enabledValue" -Result 'Success' -ReasonCode 'EVLOG_ENABLED_REMEDIATED' -Before $beforeLabel -After $afterLabel
             }
             catch {
-                Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) Enabled" -Action "SetEnabled=$enabledValue" -Result 'Failed' -Detail (Get-ErrorText -ErrorRecord $_)
+                Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) Enabled" -Action "SetEnabled=$enabledValue" -Result 'Failed' -ReasonCode 'EVLOG_REMEDIATION_FAILED' -Detail (Get-ErrorText -ErrorRecord $_)
                 $failureDetected = $true
                 if ($transactionEnabled) {
                     $stopFurtherChanges = $true
@@ -1383,19 +1540,20 @@ function Invoke-LoggingRemediation {
                 $before = Get-WinEvent -ListLog $plan.LogName
                 $beforeKb = [int64][math]::Round($before.MaximumSizeInBytes / 1KB)
                 $targetKb = if ($AllowLogSizeDecrease) { [int64]$plan.MinKB } else { [int64][math]::Max($beforeKb, $plan.MinKB) }
+                $beforeLabel = [string]$beforeKb
 
                 if ($targetKb -eq $beforeKb) {
-                    Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) MaxSizeKB" -Action "SetMaxSizeKB=$targetKb" -Result 'Skipped' -Detail 'Current size already at desired target.'
+                    Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) MaxSizeKB" -Action "SetMaxSizeKB=$targetKb" -Result 'Skipped' -ReasonCode 'NO_CHANGE_NEEDED' -Before $beforeLabel -After $beforeLabel -Detail 'Current size already at desired target.'
                     continue
                 }
 
                 if (-not $AllowLogSizeDecrease -and $targetKb -lt $beforeKb) {
-                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item "$($plan.LogName) MaxSizeKB" -Action 'BlockLogShrink' -Result 'Skipped' -Detail 'Guardrail prevents reducing event log max size.'
+                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item "$($plan.LogName) MaxSizeKB" -Action 'BlockLogShrink' -Result 'Skipped' -ReasonCode 'GUARDRAIL_BLOCK_LOG_SHRINK' -Before $beforeLabel -After ([string]$targetKb) -Detail 'Guardrail prevents reducing event log max size.'
                     continue
                 }
 
                 if ($targetKb -gt $MaximumAllowedLogSizeKB) {
-                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item "$($plan.LogName) MaxSizeKB" -Action 'BlockOversizedLogTarget' -Result 'Skipped' -Detail "Target size $targetKb KB exceeds max allowed $MaximumAllowedLogSizeKB KB."
+                    Add-RemediationAction -Actions $actions -Area 'Guardrail' -Item "$($plan.LogName) MaxSizeKB" -Action 'BlockOversizedLogTarget' -Result 'Skipped' -ReasonCode 'GUARDRAIL_TARGET_SIZE_OUT_OF_RANGE' -Before $beforeLabel -After ([string]$targetKb) -Detail "Target size $targetKb KB exceeds max allowed $MaximumAllowedLogSizeKB KB."
                     continue
                 }
 
@@ -1405,21 +1563,27 @@ function Invoke-LoggingRemediation {
                     throw ($output | Out-String).Trim()
                 }
 
-                $after = Get-WinEvent -ListLog $plan.LogName
+                $after = Invoke-WithRetry -Operation "Verify event log max size for $($plan.LogName)" `
+                    -MaxAttempts $VerificationMaxAttempts -DelayMs $VerificationRetryDelayMs -ScriptBlock {
+                        $candidate = Get-WinEvent -ListLog $plan.LogName
+                        $candidateKb = [int64][math]::Round($candidate.MaximumSizeInBytes / 1KB)
+
+                        if ($targetKb -gt $beforeKb -and $candidateKb -lt $targetKb) {
+                            throw "Verification pending: expected at least $targetKb KB, found $candidateKb KB."
+                        }
+
+                        if ($targetKb -lt $beforeKb -and $candidateKb -gt $beforeKb) {
+                            throw "Verification pending: expected decrease from $beforeKb KB, found $candidateKb KB."
+                        }
+
+                        return $candidate
+                    }
                 $afterKb = [int64][math]::Round($after.MaximumSizeInBytes / 1KB)
 
-                if ($targetKb -gt $beforeKb -and $afterKb -lt $targetKb) {
-                    throw "Verification failed: expected at least $targetKb KB, found $afterKb KB."
-                }
-
-                if ($targetKb -lt $beforeKb -and $afterKb -gt $beforeKb) {
-                    throw "Verification failed: expected a decrease from $beforeKb KB, found $afterKb KB."
-                }
-
-                Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) MaxSizeKB" -Action "SetMaxSizeKB=$targetKb" -Result 'Success'
+                Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) MaxSizeKB" -Action "SetMaxSizeKB=$targetKb" -Result 'Success' -ReasonCode 'EVLOG_SIZE_REMEDIATED' -Before $beforeLabel -After ([string]$afterKb)
             }
             catch {
-                Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) MaxSizeKB" -Action "SetMaxSizeKB=$($plan.MinKB)" -Result 'Failed' -Detail (Get-ErrorText -ErrorRecord $_)
+                Add-RemediationAction -Actions $actions -Area 'EventLog' -Item "$($plan.LogName) MaxSizeKB" -Action "SetMaxSizeKB=$($plan.MinKB)" -Result 'Failed' -ReasonCode 'EVLOG_REMEDIATION_FAILED' -Detail (Get-ErrorText -ErrorRecord $_)
                 $failureDetected = $true
                 if ($transactionEnabled) {
                     $stopFurtherChanges = $true
@@ -1454,7 +1618,7 @@ function Invoke-LoggingRemediation {
         }
 
         if ($args.Count -le 2) {
-            Add-RemediationAction -Actions $actions -Area 'AuditPolicy' -Item $plan.Subcategory -Action 'NoOp' -Result 'Skipped' -Detail 'No audit flag changes required.'
+            Add-RemediationAction -Actions $actions -Area 'AuditPolicy' -Item $plan.Subcategory -Action 'NoOp' -Result 'Skipped' -ReasonCode 'NO_CHANGE_NEEDED' -Before ([string]$plan.CurrentSetting) -After ([string]$plan.CurrentSetting) -Detail 'No audit flag changes required.'
             continue
         }
 
@@ -1466,34 +1630,44 @@ function Invoke-LoggingRemediation {
         $actionLabel = ($actionLabelParts -join ';')
 
         try {
+            $beforeSetting = [string]$plan.CurrentSetting
+            if ([string]::IsNullOrWhiteSpace($beforeSetting)) {
+                $beforeSetting = Get-AuditPolicySettingForSubcategoryText -Subcategory $plan.Subcategory
+            }
+
             $setResult = Invoke-AuditPol -Arguments $args
             if ($setResult.ExitCode -ne 0) {
                 throw "exit $($setResult.ExitCode): $(Get-CondensedText -Value $setResult.Output)"
             }
 
-            Clear-AuditPolicyCategoryTextCache
-            $verifySetting = Get-AuditPolicySettingForSubcategoryText -Subcategory $plan.Subcategory
-            $verifySet = Normalize-AuditSetting -Setting $verifySetting
-            if ($plan.EnableSuccess -and -not (Test-AuditTokenEnabled -CurrentValue $verifySet -Token 'Success')) {
-                throw 'Verification failed: Success auditing still not enabled.'
-            }
+            $verifySetting = Invoke-WithRetry -Operation "Verify audit policy for $($plan.Subcategory)" `
+                -MaxAttempts $VerificationMaxAttempts -DelayMs $VerificationRetryDelayMs -ScriptBlock {
+                    Clear-AuditPolicyCategoryTextCache
+                    $candidateSetting = Get-AuditPolicySettingForSubcategoryText -Subcategory $plan.Subcategory
+                    $candidateSet = Normalize-AuditSetting -Setting $candidateSetting
+                    if ($plan.EnableSuccess -and -not (Test-AuditTokenEnabled -CurrentValue $candidateSet -Token 'Success')) {
+                        throw 'Verification pending: Success auditing still not enabled.'
+                    }
 
-            if ($plan.DisableSuccess -and (Test-AuditTokenEnabled -CurrentValue $verifySet -Token 'Success')) {
-                throw 'Verification failed: Success auditing still not disabled.'
-            }
+                    if ($plan.DisableSuccess -and (Test-AuditTokenEnabled -CurrentValue $candidateSet -Token 'Success')) {
+                        throw 'Verification pending: Success auditing still not disabled.'
+                    }
 
-            if ($plan.EnableFailure -and -not (Test-AuditTokenEnabled -CurrentValue $verifySet -Token 'Failure')) {
-                throw 'Verification failed: Failure auditing still not enabled.'
-            }
+                    if ($plan.EnableFailure -and -not (Test-AuditTokenEnabled -CurrentValue $candidateSet -Token 'Failure')) {
+                        throw 'Verification pending: Failure auditing still not enabled.'
+                    }
 
-            if ($plan.DisableFailure -and (Test-AuditTokenEnabled -CurrentValue $verifySet -Token 'Failure')) {
-                throw 'Verification failed: Failure auditing still not disabled.'
-            }
+                    if ($plan.DisableFailure -and (Test-AuditTokenEnabled -CurrentValue $candidateSet -Token 'Failure')) {
+                        throw 'Verification pending: Failure auditing still not disabled.'
+                    }
 
-            Add-RemediationAction -Actions $actions -Area 'AuditPolicy' -Item $plan.Subcategory -Action $actionLabel -Result 'Success'
+                    return [string]$candidateSetting
+                }
+
+            Add-RemediationAction -Actions $actions -Area 'AuditPolicy' -Item $plan.Subcategory -Action $actionLabel -Result 'Success' -ReasonCode 'AUDIT_FLAG_REMEDIATED' -Before ([string]$beforeSetting) -After ([string]$verifySetting)
         }
         catch {
-            Add-RemediationAction -Actions $actions -Area 'AuditPolicy' -Item $plan.Subcategory -Action $actionLabel -Result 'Failed' -Detail (Get-ErrorText -ErrorRecord $_)
+            Add-RemediationAction -Actions $actions -Area 'AuditPolicy' -Item $plan.Subcategory -Action $actionLabel -Result 'Failed' -ReasonCode 'AUDIT_REMEDIATION_FAILED' -Before ([string]$plan.CurrentSetting) -Detail (Get-ErrorText -ErrorRecord $_)
             $failureDetected = $true
             if ($transactionEnabled) {
                 $stopFurtherChanges = $true
@@ -1503,7 +1677,7 @@ function Invoke-LoggingRemediation {
 
     if ($transactionEnabled -and $failureDetected) {
         $rollbackTriggered = $true
-        Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'Transaction' -Action 'TriggerRollback' -Result 'Failed' -Detail 'A remediation step failed; starting rollback.'
+        Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'Transaction' -Action 'TriggerRollback' -Result 'Failed' -ReasonCode 'ROLLBACK_TRIGGERED' -Detail 'A remediation step failed; starting rollback.'
 
         if ($RollbackEventLogsOnFailure -and $eventSnapshot.Count -gt 0) {
             $eventRollbackSuccess = Restore-EventLogStateSnapshot -Snapshot $eventSnapshot -Actions $actions
@@ -1515,19 +1689,19 @@ function Invoke-LoggingRemediation {
         if ($RollbackAuditPolicyOnFailure -and -not [string]::IsNullOrWhiteSpace($auditBackupPath)) {
             $auditRestore = Restore-AuditPolicyFromBackup -BackupPath $auditBackupPath
             if ($auditRestore.Success) {
-                Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'AuditPolicy' -Action 'RestoreFromBackup' -Result 'Success'
+                Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'AuditPolicy' -Action 'RestoreFromBackup' -Result 'Success' -ReasonCode 'ROLLBACK_AUDIT_RESTORED'
             }
             else {
-                Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'AuditPolicy' -Action 'RestoreFromBackup' -Result 'Failed' -Detail $auditRestore.Message
+                Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'AuditPolicy' -Action 'RestoreFromBackup' -Result 'Failed' -ReasonCode 'ROLLBACK_AUDIT_FAILED' -Detail $auditRestore.Message
                 $rollbackSucceeded = $false
             }
         }
 
         if ($rollbackSucceeded) {
-            Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'Transaction' -Action 'RollbackComplete' -Result 'Success'
+            Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'Transaction' -Action 'RollbackComplete' -Result 'Success' -ReasonCode 'ROLLBACK_COMPLETED'
         }
         else {
-            Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'Transaction' -Action 'RollbackComplete' -Result 'Failed' -Detail 'Rollback completed with one or more failures.'
+            Add-RemediationAction -Actions $actions -Area 'Rollback' -Item 'Transaction' -Action 'RollbackComplete' -Result 'Failed' -ReasonCode 'ROLLBACK_FAILED' -Detail 'Rollback completed with one or more failures.'
         }
     }
 
@@ -1563,6 +1737,7 @@ function Get-ValidatedFindings {
 
             $currentValue = ''
             $recommendedValue = ''
+            $reasonCodeValue = 'NONCOMPLIANT_UNSPECIFIED'
             if ($candidate.PSObject.Properties['Current']) {
                 $currentValue = [string]$candidate.Current
             }
@@ -1571,11 +1746,16 @@ function Get-ValidatedFindings {
                 $recommendedValue = [string]$candidate.Recommended
             }
 
+            if ($candidate.PSObject.Properties['ReasonCode'] -and -not [string]::IsNullOrWhiteSpace([string]$candidate.ReasonCode)) {
+                $reasonCodeValue = [string]$candidate.ReasonCode
+            }
+
             [void]$validated.Add([pscustomobject]@{
                     Area        = $areaValue.Trim()
                     Item        = $itemValue.Trim()
                     Current     = $currentValue
                     Recommended = $recommendedValue
+                    ReasonCode  = $reasonCodeValue
                 })
         }
         catch {
@@ -1674,8 +1854,9 @@ function Write-ComplianceOutput {
             $eventLogCount, $auditCount, $Result.FindingsShown, $Result.FindingsTruncated)
 
     foreach ($finding in $Result.Findings) {
-        Write-Host ("AUDIT_CHECK_{0}_DETAIL area={1} item={2} current={3} recommended={4}" -f `
-                $Stage, $finding.Area, $finding.Item, $finding.Current, $finding.Recommended)
+        $reasonCode = if ($finding.PSObject.Properties['ReasonCode']) { [string]$finding.ReasonCode } else { 'NONCOMPLIANT_UNSPECIFIED' }
+        Write-Host ("AUDIT_CHECK_{0}_DETAIL area={1} item={2} current={3} recommended={4} reason={5}" -f `
+                $Stage, $finding.Area, $finding.Item, $finding.Current, $finding.Recommended, $reasonCode)
     }
 }
 
@@ -1693,8 +1874,11 @@ function Write-RemediationOutput {
             $RemediationResult.FailureDetected, $RemediationResult.RollbackTriggered, $RemediationResult.RollbackSucceeded)
 
     foreach ($issue in $RemediationResult.IssueActions) {
-        Write-Host ("AUDIT_REMEDIATE_ISSUE result={0} area={1} item={2} action={3} detail={4}" -f `
-                $issue.Result, $issue.Area, $issue.Item, $issue.Action, $issue.Detail)
+        $reasonCode = if ($issue.PSObject.Properties['ReasonCode']) { [string]$issue.ReasonCode } else { 'UNSPECIFIED' }
+        $beforeValue = if ($issue.PSObject.Properties['Before']) { [string]$issue.Before } else { '' }
+        $afterValue = if ($issue.PSObject.Properties['After']) { [string]$issue.After } else { '' }
+        Write-Host ("AUDIT_REMEDIATE_ISSUE result={0} area={1} item={2} action={3} reason={4} before={5} after={6} detail={7}" -f `
+                $issue.Result, $issue.Area, $issue.Item, $issue.Action, $reasonCode, $beforeValue, $afterValue, $issue.Detail)
     }
 }
 
@@ -1736,8 +1920,11 @@ function Write-ChangeOutput {
             $ChangeSet.ChangedCount, $ChangeSet.ChangedShown, $ChangeSet.ChangedTruncated)
 
     foreach ($change in $ChangeSet.ChangedItems) {
-        Write-Host ("AUDIT_CHANGE_DETAIL area={0} item={1} action={2}" -f `
-                $change.Area, $change.Item, $change.Action)
+        $reasonCode = if ($change.PSObject.Properties['ReasonCode']) { [string]$change.ReasonCode } else { 'CHANGE_APPLIED' }
+        $beforeValue = if ($change.PSObject.Properties['Before']) { [string]$change.Before } else { '' }
+        $afterValue = if ($change.PSObject.Properties['After']) { [string]$change.After } else { '' }
+        Write-Host ("AUDIT_CHANGE_DETAIL area={0} item={1} action={2} reason={3} before={4} after={5}" -f `
+                $change.Area, $change.Item, $change.Action, $reasonCode, $beforeValue, $afterValue)
     }
 }
 
@@ -1762,6 +1949,26 @@ function Write-RollupOutput {
             $RemediationResult.RollbackTriggered, $RemediationResult.RollbackSucceeded)
 }
 
+function Write-FleetSummaryOutput {
+    param(
+        [Parameter(Mandatory = $true)]$PreResult,
+        [Parameter(Mandatory = $true)]$PostResult,
+        [Parameter(Mandatory = $true)]$RemediationResult,
+        [Parameter(Mandatory = $true)]$ChangeSet,
+        [Parameter(Mandatory = $true)][int]$FixedChecks
+    )
+
+    if ($OutputMode -ne 'Text' -and $OutputMode -ne 'Both') {
+        return
+    }
+
+    $outcome = if ($PostResult.FailedChecks -eq 0 -and (-not $RemediationResult.RollbackTriggered -or $RemediationResult.RollbackSucceeded)) { 'Success' } else { 'Failed' }
+    Write-Host ("AUDIT_FLEET_SUMMARY computer={0} outcome={1} total={2} active_before={3} remediated={4} active_now={5} pre_failed={6} post_failed={7} rem_attempted={8} rem_succeeded={9} rem_failed={10} rem_skipped={11} changed={12}" -f `
+            $env:COMPUTERNAME, $outcome, $PreResult.TotalChecks, $PreResult.PassedChecks, $FixedChecks, $PostResult.PassedChecks, `
+            $PreResult.FailedChecks, $PostResult.FailedChecks, $RemediationResult.Attempted, $RemediationResult.Succeeded, `
+            $RemediationResult.Failed, $RemediationResult.Skipped, $ChangeSet.ChangedCount)
+}
+
 function Write-ToplineOutput {
     param(
         [Parameter(Mandatory = $true)]$PreResult,
@@ -1774,7 +1981,7 @@ function Write-ToplineOutput {
         return
     }
 
-    Write-Host ("AUDIT_TOPLINE active_before={0} remediated={1} active_now={2} total={3} changed_settings={4}" -f `
+    Write-Host ("AUDIT_TOPLINE policies_active_before={0} policies_remediated={1} policies_active_now={2} total_policies={3} changed_settings={4}" -f `
             $PreResult.PassedChecks, $FixedChecks, $PostResult.PassedChecks, $PreResult.TotalChecks, $ChangeSet.ChangedCount)
 }
 
@@ -1786,7 +1993,8 @@ function Write-ContextOutput {
         [Parameter(Mandatory = $true)][bool]$Is64BitProcess,
         [Parameter(Mandatory = $true)][string]$PowerShellVersion,
         [Parameter(Mandatory = $true)][string]$AuditPolPath,
-        [Parameter(Mandatory = $true)]$PrivilegeResults
+        [Parameter(Mandatory = $true)]$PrivilegeResults,
+        [Parameter(Mandatory = $true)]$BaselineMetadata
     )
 
     if ($OutputMode -ne 'Text' -and $OutputMode -ne 'Both') {
@@ -1798,6 +2006,9 @@ function Write-ContextOutput {
     Write-Host ("AUDIT_GUARDRAILS require_system={0} require_admin={1} require_64bit={2} max_actions={3} block_disable_eventlog={4} block_log_shrink={5} block_disable_audit={6} transactional={7} failfast_on_rollback={8}" -f `
             $RequireSystemForRemediation, $RequireAdminForRemediation, $Require64BitForRemediation, $MaxRemediationActions, `
             (-not $AllowDisablingEventLogs), (-not $AllowLogSizeDecrease), (-not $AllowDisablingAuditFlags), $TransactionalRemediation, $FailFastOnRollback)
+    Write-Host ("AUDIT_BASELINE id={0} version={1} hash={2}" -f `
+            $BaselineMetadata.Id, $BaselineMetadata.Version, $BaselineMetadata.Hash)
+    Write-Host ("AUDIT_MODE auto_remediate={0} strict_report_only={1}" -f $AutoRemediate, $StrictReportOnlyMode)
 
     if ($PrivilegeResults.Count -gt 0) {
         $enabled = @($PrivilegeResults | Where-Object { $_.Enabled }).Count
@@ -1822,6 +2033,7 @@ $isAdmin = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::A
 $is64BitProcess = [Environment]::Is64BitProcess
 $psVersion = $PSVersionTable.PSVersion.ToString()
 $auditPolPath = Get-AuditPolPath
+$baselineMetadata = Get-BaselineMetadata
 $privilegeResults = @()
 
 if ($isSystem -or $isAdmin) {
@@ -1831,17 +2043,28 @@ if ($isSystem -or $isAdmin) {
 $preFindings = @(Test-LoggingCompliance)
 $preResult = New-ComplianceResult -Findings $preFindings -TotalChecks $totalChecks -DetailLimit $MaxDetailedFindings
 
-$actions = @()
+$actionBuffer = [System.Collections.Generic.List[object]]::new()
 $rollbackTriggered = $false
 $rollbackSucceeded = $true
 $remediationFailureDetected = $false
-if ($AutoRemediate -and $preResult.FailedChecks -gt 0) {
-    $remediationExecution = Invoke-LoggingRemediation -CurrentFindings $preFindings -IsSystem $isSystem -IsAdmin $isAdmin -Is64BitProcess $is64BitProcess
-    $actions = @($remediationExecution.Actions)
-    $rollbackTriggered = [bool]$remediationExecution.RollbackTriggered
-    $rollbackSucceeded = [bool]$remediationExecution.RollbackSucceeded
-    $remediationFailureDetected = [bool]$remediationExecution.FailureDetected
+if ($preResult.FailedChecks -gt 0) {
+    if ($StrictReportOnlyMode) {
+        Add-RemediationAction -Actions $actionBuffer -Area 'Guardrail' -Item 'ExecutionMode' -Action 'ReportOnlyMode' -Result 'Skipped' `
+            -ReasonCode 'MODE_REPORT_ONLY' -Detail 'Strict report-only mode is enabled; remediation was intentionally skipped.'
+    }
+    elseif ($AutoRemediate) {
+        $remediationExecution = Invoke-LoggingRemediation -CurrentFindings $preFindings -IsSystem $isSystem -IsAdmin $isAdmin -Is64BitProcess $is64BitProcess
+        foreach ($action in @($remediationExecution.Actions)) {
+            [void]$actionBuffer.Add($action)
+        }
+
+        $rollbackTriggered = [bool]$remediationExecution.RollbackTriggered
+        $rollbackSucceeded = [bool]$remediationExecution.RollbackSucceeded
+        $remediationFailureDetected = [bool]$remediationExecution.FailureDetected
+    }
 }
+
+$actions = @($actionBuffer)
 
 $remediationResult = New-RemediationResult -Actions $actions -DetailLimit $MaxActionDetails `
     -RollbackTriggered:$rollbackTriggered -RollbackSucceeded:$rollbackSucceeded -FailureDetected:$remediationFailureDetected
@@ -1855,7 +2078,7 @@ $changeSet = New-ChangeSetResult -Actions $actions -DetailLimit $MaxActionDetail
 if ($OutputMode -eq 'Text' -or $OutputMode -eq 'Both') {
     Write-ToplineOutput -PreResult $preResult -PostResult $postResult -FixedChecks $fixedChecks -ChangeSet $changeSet
     Write-ContextOutput -Identity $identity -IsSystem:$isSystem -IsAdmin:$isAdmin -Is64BitProcess:$is64BitProcess `
-        -PowerShellVersion $psVersion -AuditPolPath $auditPolPath -PrivilegeResults $privilegeResults
+        -PowerShellVersion $psVersion -AuditPolPath $auditPolPath -PrivilegeResults $privilegeResults -BaselineMetadata $baselineMetadata
     Write-ComplianceOutput -Stage 'PRE' -Result $preResult
     Write-RemediationOutput -RemediationResult $remediationResult
     Write-ComplianceOutput -Stage 'POST' -Result $postResult
@@ -1863,6 +2086,7 @@ if ($OutputMode -eq 'Text' -or $OutputMode -eq 'Both') {
     Write-Host ("AUDIT_REMEDIATE_RESULT fixed_checks={0} remaining_noncompliant={1}" -f `
             $fixedChecks, $postResult.FailedChecks)
     Write-RollupOutput -PreResult $preResult -RemediationResult $remediationResult -PostResult $postResult -ChangeSet $changeSet -FixedChecks $fixedChecks
+    Write-FleetSummaryOutput -PreResult $preResult -PostResult $postResult -RemediationResult $remediationResult -ChangeSet $changeSet -FixedChecks $fixedChecks
 }
 
 if ($OutputMode -eq 'Json' -or $OutputMode -eq 'Both') {
@@ -1890,6 +2114,21 @@ if ($OutputMode -eq 'Json' -or $OutputMode -eq 'Both') {
         RollbackTriggered = $remediationResult.RollbackTriggered
         RollbackSucceeded = $remediationResult.RollbackSucceeded
     }
+    $fleetSummary = [pscustomobject]@{
+        Computer      = $env:COMPUTERNAME
+        Outcome       = $rollupOutcome
+        TotalPolicies = $preResult.TotalChecks
+        ActiveBefore  = $preResult.PassedChecks
+        Remediated    = $fixedChecks
+        ActiveNow     = $postResult.PassedChecks
+        PreFailed     = $preResult.FailedChecks
+        PostFailed    = $postResult.FailedChecks
+        RemAttempted  = $remediationResult.Attempted
+        RemSucceeded  = $remediationResult.Succeeded
+        RemFailed     = $remediationResult.Failed
+        RemSkipped    = $remediationResult.Skipped
+        Changed       = $changeSet.ChangedCount
+    }
 
     $payload = [pscustomobject]@{
         TimestampUtc    = (Get-Date).ToUniversalTime().ToString('o')
@@ -1901,6 +2140,15 @@ if ($OutputMode -eq 'Json' -or $OutputMode -eq 'Both') {
         ScriptVersion   = $ScriptVersion
         PowerShellVersion = $psVersion
         AuditPolPath    = $auditPolPath
+        Baseline        = $baselineMetadata
+        Mode            = [pscustomobject]@{
+            AutoRemediate    = $AutoRemediate
+            StrictReportOnly = $StrictReportOnlyMode
+        }
+        Verification    = [pscustomobject]@{
+            MaxAttempts = $VerificationMaxAttempts
+            RetryDelayMs = $VerificationRetryDelayMs
+        }
         Privileges      = @($privilegeResults)
         Guardrails      = [pscustomobject]@{
             RequireSystemForRemediation = $RequireSystemForRemediation
@@ -1923,6 +2171,7 @@ if ($OutputMode -eq 'Json' -or $OutputMode -eq 'Both') {
         FixedChecks     = $fixedChecks
         Postcheck       = $postResult
         Rollup          = $rollup
+        FleetSummary    = $fleetSummary
     }
 
     Write-Host ("AUDIT_CHECK_JSON {0}" -f ($payload | ConvertTo-Json -Depth 10 -Compress))
